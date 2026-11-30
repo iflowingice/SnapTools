@@ -1,0 +1,25 @@
+# macOS 系统文件
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Swift / Xcode 构建缓存
+.build/
+.swiftpm/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+
+# 本地编译与打包产物（正式发布包建议上传到 GitHub Releases）
+*.app/
+*.zip
+*.dmg
+dist/
+
+# 编辑器临时文件
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

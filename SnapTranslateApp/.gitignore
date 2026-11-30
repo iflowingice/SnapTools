@@ -1,0 +1,17 @@
+# macOS 系统文件
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Swift / Xcode 构建缓存
+.build/
+.swiftpm/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+
+# 本地编译与打包产物（建议将 dist/ 下的 zip 和 dmg 上传到 GitHub Releases）
+SnapTranslate.app/
+SnapTranslate-Universal.zip
+dist/

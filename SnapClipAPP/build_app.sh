@@ -1,0 +1,40 @@
+#!/bin/bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+APP_NAME="SnapClip"
+APP_BUNDLE="${SCRIPT_DIR}/${APP_NAME}.app"
+SRC_DIR="${SCRIPT_DIR}/Sources"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "${TMP_DIR}"' EXIT
+
+echo "==> 清理旧包并构建 ${APP_NAME}.app 目录结构..."
+rm -rf "${APP_BUNDLE}"
+mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
+
+echo "==> 编译 Intel (x86_64) 版本..."
+swiftc -O -target x86_64-apple-macos12.0 "${SRC_DIR}/main.swift" \
+    -framework Cocoa \
+    -o "${TMP_DIR}/${APP_NAME}_x86_64"
+
+echo "==> 编译 Apple Silicon (arm64) 版本..."
+swiftc -O -target arm64-apple-macos12.0 "${SRC_DIR}/main.swift" \
+    -framework Cocoa \
+    -o "${TMP_DIR}/${APP_NAME}_arm64"
+
+echo "==> 使用 lipo 合并为双架构通用二进制 (Universal Binary)..."
+lipo -create \
+    "${TMP_DIR}/${APP_NAME}_x86_64" \
+    "${TMP_DIR}/${APP_NAME}_arm64" \
+    -output "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
+
+echo "==> 拷贝 Info.plist 与菜单栏图标素材..."
+cp "${SRC_DIR}/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
+cp "${SRC_DIR}/trayTemplate_framed.png" "${APP_BUNDLE}/Contents/Resources/trayTemplate.png"
+cp "${SRC_DIR}/trayTemplate_framed@2x.png" "${APP_BUNDLE}/Contents/Resources/trayTemplate@2x.png"
+
+echo "==> 执行本地 Ad-hoc 签名..."
+codesign --force --deep --sign - "${APP_BUNDLE}"
+
+echo "✅ 双架构通用版打包完成：${APP_BUNDLE}"
+lipo -info "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
