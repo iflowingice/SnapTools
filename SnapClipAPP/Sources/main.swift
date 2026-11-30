@@ -1,9 +1,10 @@
 import Cocoa
+import UniformTypeIdentifiers
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var menu: NSMenu!
-    private var isCapturing = false
+    private let captureController = CaptureOverlayController()
 
     private let customIconDir = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".config/snapclip", isDirectory: true)
@@ -16,22 +17,32 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
         if let button = statusItem.button {
-            button.toolTip = "左键：一键截屏到剪贴板\n右键：更多选项 / 更换图标"
+            button.toolTip = "左键：开始截屏（松手直进剪贴板；框选时按住 ⇧ Shift 激活涂鸦）\n右键：延时截图 / 更换图标"
             button.target = self
             button.action = #selector(handleButtonClick(_:))
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.sendAction(on: [.leftMouseDown, .rightMouseUp])
         }
 
         applyCurrentIcon()
 
         menu = NSMenu()
-        let snapItem = NSMenuItem(title: "区域 / 窗口截图（进剪贴板）", action: #selector(captureNow), keyEquivalent: "")
-        snapItem.target = self
-        menu.addItem(snapItem)
+        let quickItem = NSMenuItem(title: "开始截屏（框选时按 ⇧ Shift 涂鸦）", action: #selector(captureNormal), keyEquivalent: "")
+        quickItem.target = self
+        menu.addItem(quickItem)
 
-        let delayItem = NSMenuItem(title: "延时 3 秒截图（进剪贴板）", action: #selector(captureDelayed), keyEquivalent: "")
-        delayItem.target = self
-        menu.addItem(delayItem)
+        let annotateItem = NSMenuItem(title: "直接进入涂鸦截屏", action: #selector(captureWithAnnotation), keyEquivalent: "")
+        annotateItem.target = self
+        menu.addItem(annotateItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let delayQuickItem = NSMenuItem(title: "延时 3 秒截屏", action: #selector(captureDelayedNormal), keyEquivalent: "")
+        delayQuickItem.target = self
+        menu.addItem(delayQuickItem)
+
+        let delayAnnotateItem = NSMenuItem(title: "延时 3 秒涂鸦截屏", action: #selector(captureDelayedWithAnnotation), keyEquivalent: "")
+        delayAnnotateItem.target = self
+        menu.addItem(delayAnnotateItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -82,7 +93,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
         panel.title = "选择菜单栏图标（推荐透明底 PNG）"
-        panel.allowedFileTypes = ["png", "jpg", "jpeg", "svg"]
+        panel.allowedContentTypes = [.png, .jpeg, .svg]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
 
@@ -105,7 +116,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func handleButtonClick(_ sender: NSStatusBarButton) {
         guard let event = NSApp.currentEvent else {
-            captureNow()
+            captureNormal()
             return
         }
         if event.type == .rightMouseUp {
@@ -113,33 +124,25 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             statusItem.button?.performClick(nil)
             statusItem.menu = nil
         } else {
-            captureNow()
+            let isShiftAlreadyDown = event.modifierFlags.contains(.shift) || NSEvent.modifierFlags.contains(.shift)
+            captureController.startCapture(delaySeconds: 0, forceAnnotate: isShiftAlreadyDown)
         }
     }
 
-    @objc private func captureNow() {
-        runScreenCapture(args: ["-ic"])
+    @objc private func captureNormal() {
+        captureController.startCapture(delaySeconds: 0, forceAnnotate: false)
     }
 
-    @objc private func captureDelayed() {
-        runScreenCapture(args: ["-ic", "-T", "3"])
+    @objc private func captureWithAnnotation() {
+        captureController.startCapture(delaySeconds: 0, forceAnnotate: true)
     }
 
-    private func runScreenCapture(args: [String]) {
-        guard !isCapturing else { return }
-        isCapturing = true
+    @objc private func captureDelayedNormal() {
+        captureController.startCapture(delaySeconds: 3, forceAnnotate: false)
+    }
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-            process.arguments = args
-            try? process.run()
-            process.waitUntilExit()
-
-            DispatchQueue.main.async {
-                self?.isCapturing = false
-            }
-        }
+    @objc private func captureDelayedWithAnnotation() {
+        captureController.startCapture(delaySeconds: 3, forceAnnotate: true)
     }
 
     @objc private func quitApp() {
