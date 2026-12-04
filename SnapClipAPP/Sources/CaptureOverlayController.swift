@@ -119,13 +119,20 @@ private final class CaptureOverlayView: NSView, AnnotationToolbarDelegate {
 
     private let screenImage: NSImage
     private let screenCGImage: CGImage
+    private let screenOrigin: CGPoint
+    private let windowsOnScreen: [DetectedWindowInfo]
     private let backingScale: CGFloat
     private let forceAnnotate: Bool
 
     private var phase: Phase = .selecting
+    private var isWindowPickMode: Bool = false
+    private var hoveredWindow: DetectedWindowInfo?
     private var dragStart: CGPoint?
     private var selectionRect: CGRect = .zero
     private var isShiftDown: Bool = false
+    private var isOptionDown: Bool = false
+    private var isCommandDown: Bool = false
+    private var shouldSendToFloatingBoard: Bool = false
 
     private var currentTool: AnnotationTool? = AnnotationPreferences.lastTool
     private var currentStrokeIndex: Int = AnnotationPreferences.lastStrokeIndex
@@ -141,9 +148,18 @@ private final class CaptureOverlayView: NSView, AnnotationToolbarDelegate {
     private let toolbar = AnnotationToolbarView()
 
     var onFinish: (() -> Void)?
+    var onImageCaptured: ((NSImage, Data?, Bool) -> Void)?
 
     private var willAnnotateOnRelease: Bool {
         forceAnnotate || isShiftDown || NSEvent.modifierFlags.contains(.shift)
+    }
+
+    private var willSendToFloatingOnRelease: Bool {
+        shouldSendToFloatingBoard || isOptionDown || NSEvent.modifierFlags.contains(.option)
+    }
+
+    private var willTranslateOnRelease: Bool {
+        isCommandDown || NSEvent.modifierFlags.contains(.command)
     }
 
     /// 右下角缩放手柄的可视绘制区域（10×10）
@@ -156,17 +172,36 @@ private final class CaptureOverlayView: NSView, AnnotationToolbarDelegate {
         CGRect(x: selectionRect.maxX - 9, y: selectionRect.minY - 9, width: 18, height: 18)
     }
 
-    init(frame: NSRect, screenImage: NSImage, screenCGImage: CGImage, forceAnnotate: Bool) {
+    init(
+        frame: NSRect,
+        screenOrigin: CGPoint,
+        windowsOnScreen: [DetectedWindowInfo],
+        screenImage: NSImage,
+        screenCGImage: CGImage,
+        forceAnnotate: Bool,
+        forceFloatingBoard: Bool = false,
+        initialWindowPick: Bool = false
+    ) {
         self.screenImage = screenImage
         self.screenCGImage = screenCGImage
+        self.screenOrigin = screenOrigin
+        self.windowsOnScreen = windowsOnScreen
         self.backingScale = CGFloat(screenCGImage.width) / max(frame.width, 1.0)
         self.forceAnnotate = forceAnnotate
+        self.shouldSendToFloatingBoard = forceFloatingBoard
+        self.isWindowPickMode = initialWindowPick
         self.isShiftDown = NSEvent.modifierFlags.contains(.shift)
+        self.isOptionDown = NSEvent.modifierFlags.contains(.option)
+        self.isCommandDown = NSEvent.modifierFlags.contains(.command)
         super.init(frame: frame)
 
         toolbar.delegate = self
         toolbar.isHidden = true
         addSubview(toolbar)
+
+        if initialWindowPick {
+            updateHoveredWindow(atCocoaPoint: NSEvent.mouseLocation)
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -176,7 +211,7 @@ private final class CaptureOverlayView: NSView, AnnotationToolbarDelegate {
     override func resetCursorRects() {
         switch phase {
         case .selecting:
-            addCursorRect(bounds, cursor: .crosshair)
+            addCursorRect(bounds, cursor: isWindowPickMode ? .pointingHand : .crosshair)
         case .annotating:
             addCursorRect(bounds, cursor: .arrow)
             if selectionRect.width > 1 && selectionRect.height > 1 {
@@ -215,10 +250,13 @@ private final class CaptureOverlayView: NSView, AnnotationToolbarDelegate {
             return
         }
 
-        // 选区拖拽时画一层极淡的选区提示，保持画面通透
+        // 选区拖拽或单窗口吸附时画一层柔和的选区提示，保持画面通透
         if phase == .selecting {
             ctx.saveGState()
-            ctx.setFillColor(NSColor.white.withAlphaComponent(0.08).cgColor)
+            let fillColor = isWindowPickMode
+                ? NSColor.systemBlue.withAlphaComponent(0.14)
+                : NSColor.white.withAlphaComponent(0.08)
+            ctx.setFillColor(fillColor.cgColor)
             ctx.fill(selectionRect)
             ctx.restoreGState()
         }
@@ -266,7 +304,16 @@ private final class CaptureOverlayView: NSView, AnnotationToolbarDelegate {
         let pixelW = Int(round(selectionRect.width * backingScale))
         let pixelH = Int(round(selectionRect.height * backingScale))
         let annotateActive = (phase == .selecting) && willAnnotateOnRelease
-        let text = annotateActive ? "\(pixelW) × \(pixelH) · 涂鸦" : "\(pixelW) × \(pixelH)"
+        let floatingActive = (phase == .selecting) && willSendToFloatingOnRelease
+        let translateActive = (phase == .selecting) && willTranslateOnRelease
+        var text = "\(pixelW) × \(pixelH)"
+        if phase == .selecting && isWindowPickMode {
+            let winName = hoveredWindow?.ownerName ?? ""
+            text = winName.isEmpty ? "单窗口 · \(text)" : "\(winName) · \(text)"
+        }
+        if annotateActive { text += " · 涂鸦" }
+        if floatingActive { text += " · 临时剪切板" }
+        if translateActive { text += " · 翻译" }
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
             .foregroundColor: NSColor.white
@@ -283,15 +330,47 @@ private final class CaptureOverlayView: NSView, AnnotationToolbarDelegate {
 
         let pillRect = CGRect(x: badgeX, y: badgeY, width: badgeW, height: badgeH)
         let path = NSBezierPath(roundedRect: pillRect, xRadius: 5, yRadius: 5)
-        let bgColor = annotateActive
-            ? NSColor(srgbRed: 0.92, green: 0.45, blue: 0.08, alpha: 0.90)
-            : NSColor.black.withAlphaComponent(0.75)
+        let bgColor: NSColor
+        if annotateActive && floatingActive {
+            bgColor = NSColor(srgbRed: 0.45, green: 0.35, blue: 0.90, alpha: 0.92)
+        } else if annotateActive {
+            bgColor = NSColor(srgbRed: 0.92, green: 0.45, blue: 0.08, alpha: 0.90)
+        } else if floatingActive {
+            bgColor = NSColor(srgbRed: 0.10, green: 0.50, blue: 0.95, alpha: 0.92)
+        } else {
+            bgColor = NSColor.black.withAlphaComponent(0.75)
+        }
         bgColor.setFill()
         path.fill()
         (text as NSString).draw(
             at: NSPoint(x: pillRect.minX + 7, y: pillRect.minY + 4),
             withAttributes: attrs
         )
+    }
+
+    private func updateHoveredWindow(atCocoaPoint cocoaPoint: CGPoint) {
+        guard isWindowPickMode, phase == .selecting else { return }
+        if let win = WindowDetector.window(atCocoaPoint: cocoaPoint, in: windowsOnScreen) {
+            hoveredWindow = win
+            let local = CGRect(
+                x: win.cocoaFrame.origin.x - screenOrigin.x,
+                y: win.cocoaFrame.origin.y - screenOrigin.y,
+                width: win.cocoaFrame.width,
+                height: win.cocoaFrame.height
+            ).intersection(bounds)
+            selectionRect = local.isNull ? .zero : local
+        } else {
+            hoveredWindow = nil
+            selectionRect = .zero
+        }
+        needsDisplay = true
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        if phase == .selecting && isWindowPickMode {
+            updateHoveredWindow(atCocoaPoint: NSEvent.mouseLocation)
+        }
+        super.mouseMoved(with: event)
     }
 
     // MARK: - Mouse Events
@@ -301,6 +380,10 @@ private final class CaptureOverlayView: NSView, AnnotationToolbarDelegate {
 
         switch phase {
         case .selecting:
+            if isWindowPickMode {
+                updateHoveredWindow(atCocoaPoint: NSEvent.mouseLocation)
+                return
+            }
             dragStart = point
             selectionRect = CGRect(origin: point, size: .zero)
             needsDisplay = true
@@ -352,6 +435,10 @@ private final class CaptureOverlayView: NSView, AnnotationToolbarDelegate {
 
         switch phase {
         case .selecting:
+            if isWindowPickMode {
+                updateHoveredWindow(atCocoaPoint: NSEvent.mouseLocation)
+                return
+            }
             guard let start = dragStart else { return }
             let clamped = CGPoint(
                 x: max(bounds.minX, min(rawPoint.x, bounds.maxX)),
@@ -456,9 +543,13 @@ private final class CaptureOverlayView: NSView, AnnotationToolbarDelegate {
 
     override func flagsChanged(with event: NSEvent) {
         if phase == .selecting {
-            let nowDown = event.modifierFlags.contains(.shift)
-            if nowDown != isShiftDown {
-                isShiftDown = nowDown
+            let shiftNow = event.modifierFlags.contains(.shift)
+            let optionNow = event.modifierFlags.contains(.option)
+            let cmdNow = event.modifierFlags.contains(.command)
+            if shiftNow != isShiftDown || optionNow != isOptionDown || cmdNow != isCommandDown {
+                isShiftDown = shiftNow
+                isOptionDown = optionNow
+                isCommandDown = cmdNow
                 needsDisplay = true
             }
         }
@@ -471,6 +562,9 @@ private final class CaptureOverlayView: NSView, AnnotationToolbarDelegate {
             dragStart = nil
             if selectionRect.width >= 8 && selectionRect.height >= 8 {
                 playShutterSound()
+                if isOptionDown || event.modifierFlags.contains(.option) || NSEvent.modifierFlags.contains(.option) {
+                    shouldSendToFloatingBoard = true
+                }
                 let shouldAnnotate = forceAnnotate
                     || isShiftDown
                     || event.modifierFlags.contains(.shift)
@@ -527,6 +621,20 @@ private final class CaptureOverlayView: NSView, AnnotationToolbarDelegate {
         // Esc 取消
         if event.keyCode == 53 {
             onFinish?()
+            return
+        }
+        // Space 空格：选区阶段在「区域框选」与「单窗口精准吸附」间一键切换
+        if event.keyCode == 49, phase == .selecting {
+            isWindowPickMode.toggle()
+            dragStart = nil
+            if isWindowPickMode {
+                updateHoveredWindow(atCocoaPoint: NSEvent.mouseLocation)
+            } else {
+                hoveredWindow = nil
+                selectionRect = .zero
+                needsDisplay = true
+            }
+            window?.invalidateCursorRects(for: self)
             return
         }
         // Enter / Return 保存到剪贴板
@@ -655,11 +763,14 @@ private final class CaptureOverlayView: NSView, AnnotationToolbarDelegate {
 
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        if let pngData = bitmapRep.representation(using: .png, properties: [:]) {
+        let pngData = bitmapRep.representation(using: .png, properties: [:])
+        if let pngData = pngData {
             pasteboard.setData(pngData, forType: .png)
         }
         pasteboard.writeObjects([finalImage])
 
+        let sendToFloating = shouldSendToFloatingBoard || NSEvent.modifierFlags.contains(.option)
+        onImageCaptured?(finalImage, pngData, sendToFloating)
         onFinish?()
     }
 }
@@ -667,21 +778,55 @@ private final class CaptureOverlayView: NSView, AnnotationToolbarDelegate {
 final class CaptureOverlayController {
     private var overlayWindow: CaptureOverlayWindow?
     private var isActive = false
+    var isCapturing: Bool { isActive }
+    var onImageCaptured: ((NSImage, Data?, NSScreen?, Bool) -> Void)?
 
-    func startCapture(delaySeconds: TimeInterval = 0, forceAnnotate: Bool = false) {
+    func startCapture(delaySeconds: TimeInterval = 0, forceAnnotate: Bool = false, forceFloatingBoard: Bool = false, initialWindowPick: Bool = false) {
         guard !isActive else { return }
+
+        if !CGPreflightScreenCaptureAccess() {
+            CGRequestScreenCaptureAccess()
+            showPermissionAlert()
+            return
+        }
+
         isActive = true
 
         if delaySeconds > 0 {
             DispatchQueue.main.asyncAfter(deadline: .now() + delaySeconds) { [weak self] in
-                self?.captureCurrentScreenAndPresent(forceAnnotate: forceAnnotate)
+                self?.captureCurrentScreenAndPresent(
+                    forceAnnotate: forceAnnotate,
+                    forceFloatingBoard: forceFloatingBoard,
+                    initialWindowPick: initialWindowPick
+                )
             }
         } else {
-            captureCurrentScreenAndPresent(forceAnnotate: forceAnnotate)
+            captureCurrentScreenAndPresent(
+                forceAnnotate: forceAnnotate,
+                forceFloatingBoard: forceFloatingBoard,
+                initialWindowPick: initialWindowPick
+            )
         }
     }
 
-    private func captureCurrentScreenAndPresent(forceAnnotate: Bool) {
+    private func showPermissionAlert() {
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "需要开启「屏幕录制」权限"
+            alert.informativeText = "由于 SnapClipApp 刚更新版本，请在「系统设置 → 隐私与安全性 → 录屏与系统录音」中重新勾选 SnapClipApp 开关（若已在列表中，先关闭再打开一次），然后重新截屏即可。"
+            alert.alertStyle = .informational
+            alert.addButton(withTitle: "打开系统设置")
+            alert.addButton(withTitle: "稍后")
+            if alert.runModal() == .alertFirstButtonReturn {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
+    }
+
+    private func captureCurrentScreenAndPresent(forceAnnotate: Bool, forceFloatingBoard: Bool, initialWindowPick: Bool) {
         let mouseLoc = NSEvent.mouseLocation
         let targetScreen = NSScreen.screens.first(where: { NSMouseInRect(mouseLoc, $0.frame, false) })
             ?? NSScreen.main
@@ -692,6 +837,7 @@ final class CaptureOverlayController {
             return
         }
 
+        let windowsSnapshot = WindowDetector.visibleWindows()
         let screenFrame = screen.frame
         let primaryHeight = primaryScreen.frame.height
         let quartzX = Int(round(screenFrame.origin.x))
@@ -720,12 +866,28 @@ final class CaptureOverlayController {
                     self.isActive = false
                     return
                 }
-                self.presentOverlay(on: screen, nsImage: nsImage, cgImage: cgImage, forceAnnotate: forceAnnotate)
+                self.presentOverlay(
+                    on: screen,
+                    windowsOnScreen: windowsSnapshot,
+                    nsImage: nsImage,
+                    cgImage: cgImage,
+                    forceAnnotate: forceAnnotate,
+                    forceFloatingBoard: forceFloatingBoard,
+                    initialWindowPick: initialWindowPick
+                )
             }
         }
     }
 
-    private func presentOverlay(on screen: NSScreen, nsImage: NSImage, cgImage: CGImage, forceAnnotate: Bool) {
+    private func presentOverlay(
+        on screen: NSScreen,
+        windowsOnScreen: [DetectedWindowInfo],
+        nsImage: NSImage,
+        cgImage: CGImage,
+        forceAnnotate: Bool,
+        forceFloatingBoard: Bool,
+        initialWindowPick: Bool
+    ) {
         let window = CaptureOverlayWindow(
             contentRect: screen.frame,
             styleMask: .borderless,
@@ -737,15 +899,23 @@ final class CaptureOverlayController {
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false
+        window.acceptsMouseMovedEvents = true
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.ignoresMouseEvents = false
 
         let overlayView = CaptureOverlayView(
             frame: NSRect(origin: .zero, size: screen.frame.size),
+            screenOrigin: screen.frame.origin,
+            windowsOnScreen: windowsOnScreen,
             screenImage: nsImage,
             screenCGImage: cgImage,
-            forceAnnotate: forceAnnotate
+            forceAnnotate: forceAnnotate,
+            forceFloatingBoard: forceFloatingBoard,
+            initialWindowPick: initialWindowPick
         )
+        overlayView.onImageCaptured = { [weak self] image, pngData, sendToFloating in
+            self?.onImageCaptured?(image, pngData, screen, sendToFloating)
+        }
         overlayView.onFinish = { [weak self] in
             self?.dismissOverlay()
         }
